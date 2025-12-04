@@ -1,0 +1,316 @@
+---
+title: "P8105 Homework 6"
+author: "Haochen Yu"
+output: github_document
+---
+
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+
+library(tidyverse)
+library(p8105.datasets)
+library(broom)
+library(purrr)
+library(modelr)
+library(janitor)
+```
+
+Problem 1
+```{r}
+homicide_raw <- read_csv("homicide-data.csv")
+
+
+homicide_raw |> 
+  glimpse()
+
+homicide_df <- homicide_raw |>
+  mutate(
+    city_state = str_c(city, state, sep = ", "),
+    solved = if_else(disposition == "Closed by arrest", 1L, 0L),
+    victim_age = as.numeric(victim_age)
+  ) |>
+  filter(
+    !city_state %in% c("Dallas, TX", "Phoenix, AZ", 
+                       "Kansas City, MO", "Tulsa, AL")
+  ) |>
+  filter(victim_race %in% c("White", "Black"))
+
+# Check number of cases per city
+homicide_df |>
+  count(city_state) |>
+  arrange(desc(n))
+```
+
+```{r}
+baltimore_df <- homicide_df |>
+  filter(city_state == "Baltimore, MD")
+
+baltimore_fit <- glm(
+  solved ~ victim_age + victim_sex + victim_race,
+  data = baltimore_df,
+  family = binomial()
+)
+
+summary(baltimore_fit)
+```
+
+```{r}
+baltimore_or <- baltimore_fit |>
+  tidy(exponentiate = TRUE, conf.int = TRUE) |>
+  filter(term == "victim_sexMale") |>
+  select(term, estimate, conf.low, conf.high)
+
+baltimore_or
+```
+
+
+
+```{r}
+city_or <- homicide_df |>
+  group_by(city_state) |>
+  nest() |>
+  mutate(
+    model = map(
+      data,
+      ~ glm(
+        solved ~ victim_age + victim_sex + victim_race,
+        data = .x,
+        family = binomial()
+      )
+    ),
+    results = map(
+      model,
+      ~ tidy(.x, exponentiate = TRUE, conf.int = TRUE)
+    )
+  ) |>
+  unnest(results) |>
+  filter(term == "victim_sexMale") |>
+  select(city_state, estimate, conf.low, conf.high) |>
+  ungroup()
+
+city_or
+```
+
+
+```{r}
+city_or |>
+  mutate(city_state = fct_reorder(city_state, estimate)) |>
+  ggplot(aes(x = city_state, y = estimate)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  coord_flip() +
+  labs(
+    x = "City",
+    y = "Adjusted odds ratio (male vs female)",
+    title = "Adjusted OR for case resolution (male vs female victims) by city"
+  )
+
+```
+For Baltimore, the adjusted odds ratio for case resolution comparing male to female victims is about 0.43, 95%Ci(0.32,0.56).It is below 1, hence after adjusting for age and race, homicides of male victims appear less likely to be solved than those of female victims.
+
+Across cities, most estimated odds ratios are near 1 and many confidence intervals include 1, suggesting little clear effect of victim sex on case resolution in most places.
+
+Problem 2
+```{r}
+data("weather_df")
+
+weather_clean <- weather_df |>
+  drop_na(tmax, tmin, prcp)   
+
+fit_full <- lm(tmax ~ tmin + prcp, data = weather_clean)
+
+glance(fit_full)
+tidy(fit_full)
+```
+
+
+```{r}
+set.seed(123)
+
+boot_df <- weather_clean |>
+  modelr::bootstrap(5000)   # 5000 bootstrap samples
+
+boot_results <- boot_df |>
+  mutate(
+    # fit model in each bootstrap sample
+    model = map(strap, ~ lm(tmax ~ tmin + prcp, data = .x)),
+    # extract model-level and coefficient-level summaries
+    glance = map(model, glance),
+    tidy = map(model, tidy),
+    # R^2 from glance
+    r_squared = map_dbl(glance, "r.squared"),
+    # slopes for tmin and prcp from tidy
+    beta_tmin = map_dbl(
+      tidy,
+      ~ filter(.x, term == "tmin") |> pull(estimate)
+    ),
+    beta_prcp = map_dbl(
+      tidy,
+      ~ filter(.x, term == "prcp") |> pull(estimate)
+    ),
+    # product of slopes
+    beta_prod = beta_tmin * beta_prcp
+  )
+```
+
+
+```{r}
+boot_long <- boot_results |>
+  select(r_squared, beta_prod) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = "quantity",
+    values_to = "value"
+  )
+
+boot_long |>
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 50) +
+  facet_wrap(~ quantity, scales = "free_x") +
+  labs(
+    x = "Bootstrap estimate",
+    y = "Count",
+    title = "Bootstrap distributions of R^2 and beta_tmin * beta_prcp"
+  )
+```
+
+```{r}
+boot_ci <- boot_results |>
+  summarize(
+    r2_lower = quantile(r_squared, 0.025),
+    r2_upper = quantile(r_squared, 0.975),
+    prod_lower = quantile(beta_prod, 0.025),
+    prod_upper = quantile(beta_prod, 0.975)
+  )
+
+boot_ci
+
+```
+The bootstrap distribution of R^2 is tight and approximately symmetric, with most values between about 0.93 and 0.95. Using the 2.5% and 97.5% quantiles, the 95% CI for R^2 is roughly(0.934,0.946), which shows fairly stable explanatory power of the model.
+The distribution of betatmin x betaprcp is wider and clearly negative, with 95% bootstrao interval about (-0.0082,-0.0037). This indicates that the product oif the two slope coefficients is consistently negative.
+
+Probelm 3
+
+
+```{r}
+birthweight_raw <- read_csv("birthweight.csv")
+
+
+bw_df <- birthweight_raw |>
+  mutate(
+    # categorical variables as factors
+    babysex = factor(babysex),
+    malform = factor(malform),
+    frace = factor(frace),
+    mrace = factor(mrace)
+  )
+
+bw_df |>
+  summarize(across(everything(), ~ sum(is.na(.x))))
+
+```
+
+
+ We treat babysex, malform, frace, and mrace as categorical predictors and confirm that there are no missing values in the dataset.
+
+```{r}
+fit_my <- lm(
+  bwt ~ bhead + blength + gaweeks + babysex +
+    ppbmi + wtgain + smoken + momage,
+  data = bw_df
+)
+
+summary(fit_my)
+```
+
+My proposed model uses head circumference, length, and gestational age as core fetal growth predictors, and includes sex of the baby and several maternal characteristics (pre-pregnancy BMI, weight gain, smoking, and age). These variables are expected to be biologically related to birthweight and provide a reasonably rich but interpretable model.
+
+```{r}
+bw_resid <- bw_df |>
+  add_predictions(fit_my) |>
+  add_residuals(fit_my)
+
+bw_resid |>
+  ggplot(aes(x = pred, y = resid)) +
+  geom_point(alpha = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    x = "Fitted birthweight",
+    y = "Residual",
+    title = "Residuals vs fitted values for proposed birthweight model"
+  )
+```
+
+
+
+ The residuals are roughly centered around zero across the range of fitted values, with some spread increasing at higher birthweights but no strong curvature. This suggests that the linear model is reasonably appropriate, although there may be mild heteroscedasticity.
+
+
+
+```{r}
+set.seed(123)
+
+cv_df <- crossv_mc(bw_df, n = 100)
+
+cv_results <- cv_df |>
+  mutate(
+    train = map(train, as_tibble),
+    test  = map(test, as_tibble),
+    # fit models on training data
+    fit_my = map(
+      train,
+      ~ lm(
+        bwt ~ bhead + blength + gaweeks + babysex +
+          ppbmi + wtgain + smoken + momage,
+        data = .x
+      )
+    ),
+    fit_m2 = map(
+      train,
+      ~ lm(bwt ~ blength + gaweeks, data = .x)
+    ),
+    fit_m3 = map(
+      train,
+      ~ lm(bwt ~ bhead * blength * babysex, data = .x)
+    ),
+    # compute RMSE on test data
+    rmse_my = map2_dbl(fit_my, test, ~ rmse(model = .x, data = .y)),
+    rmse_m2 = map2_dbl(fit_m2, test, ~ rmse(model = .x, data = .y)),
+    rmse_m3 = map2_dbl(fit_m3, test, ~ rmse(model = .x, data = .y))
+  ) |>
+  select(rmse_my, rmse_m2, rmse_m3) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = "model",
+    values_to = "rmse"
+  ) |>
+  mutate(
+    model = recode(
+      model,
+      rmse_my = "My model",
+      rmse_m2 = "Length + gestational age",
+      rmse_m3 = "Head*Length*Sex (full interaction)"
+    )
+  )
+
+cv_results |>
+  ggplot(aes(x = model, y = rmse)) +
+  geom_boxplot() +
+  labs(
+    x = "Model",
+    y = "RMSE",
+    title = "Cross-validated prediction error for birthweight models"
+  )
+```
+The model with only length and gestational age has the largest RMSE and predicts worst.
+My model has the lowest RMSE and predicts best.
+The full interaction model is in between: better than the simple model but not better than my simpler proposed model.
+
+
+
